@@ -14,7 +14,7 @@ test('administrator can inspect library configuration and a video', async ({ pag
   await page.getByRole('button',{name:/admin panel/i}).click();
   await page.getByTestId('admin-tab-diagnostics').click();
   await expect(page.getByRole('heading',{name:'Library diagnostics'})).toBeVisible();
-  await expect(page.getByText('contentDirectory',{exact:true})).toBeVisible();
+  await expect(page.getByText('contentRoots',{exact:true})).toBeVisible();
   await page.getByLabel('Course ID',{exact:true}).fill(course.id);
   await page.getByRole('button',{name:'Inspect video',exact:true}).click();
   await expect(page.getByText(/Checked \d+ of \d+ files\. Missing:/)).toBeVisible();

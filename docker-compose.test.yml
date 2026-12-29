@@ -3,10 +3,11 @@ services:
   fixtures:
     image: node:24-alpine
     entrypoint: /bin/sh
-    command: ["-ec", "cp -R /fixtures/content/. /content/; cp -R /fixtures/branding/. /branding/; chown -R 1000:1000 /content /branding"]
+    command: ["-ec", "cp -R /fixtures/content/. /content/; cp -R /fixtures/content/. /content-secondary/; cp -R /fixtures/branding/. /branding/; chown -R 1000:1000 /content /content-secondary /branding"]
     volumes:
       - ./frontend/tests/fixtures:/fixtures:ro
       - test_content:/content
+      - test_content_secondary:/content-secondary
       - test_branding:/branding
 
   web:
@@ -22,6 +23,9 @@ services:
       PORT: 3000
       NODE_ENV: production
       DATABASE_PATH: /app/data/database/database.sqlite
+      # Two roots holding the same fixture library exercise same-named
+      # courses that must stay distinct (tests/e2e/multi-root.spec.js).
+      CONTENT_DIRS: primary=/courses/primary,secondary=/courses/secondary
       ADMIN_NAME: root
       ADMIN_PASSWORD: TestAdminPass!
       # The browser suite deliberately creates many users and sessions from
@@ -31,7 +35,8 @@ services:
       CREDENTIAL_BOOTSTRAP_REQUEST_LIMIT: 10000
     volumes:
       - test_database:/app/data/database
-      - test_content:/app/data/content
+      - test_content:/courses/primary
+      - test_content_secondary:/courses/secondary:ro
       - test_branding:/app/data/branding
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/status/health >/dev/null 2>&1 || exit 1"]
@@ -46,7 +51,8 @@ services:
       dockerfile: Dockerfile.prod
       target: test-runner
     volumes:
-      # Mutation tests must edit the same isolated files served by web.
+      # Mutation tests must edit the same isolated files served by web's
+      # primary root.
       - test_content:/work/tests/fixtures/content
       - test_branding:/work/tests/fixtures/branding
     depends_on:
@@ -61,4 +67,5 @@ services:
 volumes:
   test_database:
   test_content:
+  test_content_secondary:
   test_branding:

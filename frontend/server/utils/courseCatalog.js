@@ -1,6 +1,8 @@
 import { summarizeVideoProgress } from './userCourseProgress.js';
 
 const registeredDatabases = new WeakSet();
+// Courses are listed only while both the course folder and its root are present.
+const VISIBLE = 'available = 1 AND content_root_id IN (SELECT id FROM content_roots WHERE is_configured = 1 AND is_available = 1)';
 
 // Work only with the indexed video IDs. A user's old progress may reference
 // removed videos, so counting keys in their saved map isn't sufficient.
@@ -9,7 +11,7 @@ function matchingIds(db, view, progress) {
   if (view === 'favorites') return ids.filter(id => progress[id]?.favorite);
   const matches = [];
   const candidates = db.prepare(`SELECT id, video_ids FROM courses
-    WHERE available = 1 AND id IN (SELECT value FROM json_each(?))`);
+    WHERE ${VISIBLE} AND id IN (SELECT value FROM json_each(?))`);
   for (const row of candidates.iterate(JSON.stringify(ids))) {
     const summary = summarizeVideoProgress(JSON.parse(row.video_ids), progress[row.id]);
     if (view === 'completed' ? summary.complete : summary.started && !summary.complete) matches.push(row.id);
@@ -22,7 +24,7 @@ export function queryCourseCatalog(db, { sort = 'title', category, search = '', 
     db.function('unicode_lower', { deterministic: true }, value => String(value ?? '').toLowerCase());
     registeredDatabases.add(db);
   }
-  const where = ['available = 1'];
+  const where = [VISIBLE];
   const args = [];
   if (view !== 'all') {
     where.push('id IN (SELECT value FROM json_each(?))');

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
-import { resolveCourseDir, resolvePathInCourse, assertResolvedInside } from './courseHelpers.js';
+import { resolveExistingPathInCourse } from './courseHelpers.js';
 
 export function probeMedia(file, timeout = 10000) {
   return new Promise(resolve => {
@@ -34,20 +34,21 @@ export function mediaWarnings(probe) {
 }
 
 // One bounded probe per request; file paths come exclusively from the indexed tree.
+// `course` carries the indexed row plus the location from resolveCourseById.
 export async function diagnoseCourse(course, videoIndex = 0) {
   let data;
   try { data = JSON.parse(course.data); }
   catch { return { courseId: course.id, error: 'Indexed metadata is invalid. Rescan the course after checking its folder.' }; }
   const videos = (data.lessons || []).flatMap(lesson => (lesson.videos || []).map(video => ({ folder: lesson.folder || '', file: video.file })));
-  let root;
-  try { root = resolveCourseDir(course.folder_name); }
-  catch { return { courseId: course.id, error: 'Indexed course folder is invalid.' }; }
+  const root = course.courseDir;
+  if (!root) return { courseId: course.id, error: 'Indexed course folder is invalid.' };
   const missing = [], fileErrors = [];
   function inspectPath(video) {
     const label = [video.folder, video.file].filter(Boolean).join('/');
     try {
-      const file = resolvePathInCourse(root, video.folder, video.file);
-      if (!assertResolvedInside(root, file)) { missing.push(label); return null; }
+      let file;
+      try { file = resolveExistingPathInCourse(course, video.folder, video.file); }
+      catch (error) { if (error.statusCode === 404) { missing.push(label); return null; } throw error; }
       if (!fs.statSync(file).isFile()) { fileErrors.push({ file: label, message: 'Path is not a regular file.' }); return null; }
       fs.accessSync(file, fs.constants.R_OK);
       return file;

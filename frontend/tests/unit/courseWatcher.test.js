@@ -6,15 +6,45 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { once } from 'node:events';
 import { topLevelCoursePath, scanCoursesOnStartup, initialScanStatus, closeCourseWatchers, setupFileWatcher, synchronizeCourseThumbnail, watcherInterval, getWatcherConfiguration } from '../../server/utils/courseWatcher.js';
+import { deriveCourseId } from '../../server/utils/courseIdentity.js';
+import { parseContentRoots, synchronizeContentRoots } from '../../server/utils/contentRoots.js';
 import { getDb } from '../../server/utils/db.js';
 
+const ROOT = 'watch';
+const originalContentDirs = process.env.CONTENT_DIRS;
 let tempDir;
+
+function useTempRoot(prefix) {
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  process.env.CONTENT_DIRS = `${ROOT}=${tempDir}`;
+  synchronizeContentRoots(getDb(), parseContentRoots());
+  return tempDir;
+}
+
+function insertCourse(relativePath, fields = {}) {
+  const id = deriveCourseId(ROOT, relativePath);
+  const row = { title: relativePath, description: null, category: null, release_date: null, thumbnail_data: null, ...fields };
+  getDb().prepare(`
+    INSERT INTO courses (id, content_root_id, relative_path, title, description, category, release_date, thumbnail_data, data)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(id, ROOT, relativePath, row.title, row.description, row.category, row.release_date, row.thumbnail_data,
+    JSON.stringify({ id, title: row.title, lessons: [] }));
+  return id;
+}
+
+const generated = (title) => async (courseDir, coursePath, id) => ({
+  id, title, lessons: [], description: '', category: '', releaseDate: '', thumbnail: ''
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
   if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
-  delete process.env.CONTENT_DIR;
-  getDb().prepare("DELETE FROM courses WHERE id = 'c'").run();
-  getDb().prepare("DELETE FROM courses WHERE id = 'metadata-course'").run();
+  tempDir = null;
+  const db = getDb();
+  db.prepare('DELETE FROM courses WHERE content_root_id = ?').run(ROOT);
+  db.prepare('DELETE FROM content_roots WHERE id = ?').run(ROOT);
+  process.env.CONTENT_DIRS = originalContentDirs;
+  synchronizeContentRoots(db, parseContentRoots());
 });
 
 describe('course watcher routing', () => {
@@ -30,8 +60,7 @@ describe('course watcher routing', () => {
     [undefined, 60000],
     [120000, 120000],
   ])('applies polling interval %s to binary files as well as metadata', async (interval, expected) => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-watcher-polling-'));
-    process.env.CONTENT_DIR = tempDir;
+    useTempRoot('sg-watcher-polling-');
     fs.writeFileSync(path.join(tempDir, 'lesson.mp4'), 'video');
     fs.writeFileSync(path.join(tempDir, 'course.json'), '{}');
     const lesson = path.join(tempDir, 'A', '01');
@@ -57,30 +86,30 @@ describe('course watcher routing', () => {
   });
 
   it('does not overwrite a UI thumbnail uploaded while a cover image is processing', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-thumb-cas-'));
-    process.env.CONTENT_DIR = tempDir;
-    fs.mkdirSync(path.join(tempDir, 'Metadata Course'));
-    fs.writeFileSync(path.join(tempDir, 'Metadata Course', 'cover.png'), 'local cover');
+    const root = useTempRoot('sg-thumb-cas-');
+    const coursePath = path.join(root, 'Metadata Course');
+    fs.mkdirSync(coursePath);
+    fs.writeFileSync(path.join(coursePath, 'cover.png'), 'local cover');
     const db = getDb();
-    db.prepare("INSERT INTO courses (id, title, folder_name, data, thumbnail_data) VALUES ('metadata-course', 'Test', 'Metadata Course', '{}', ?)").run(Buffer.from('original'));
+    const id = insertCourse('Metadata Course', { thumbnail_data: Buffer.from('original') });
     let release;
     vi.spyOn(thumbnails, 'readAndProcessThumbnail').mockReturnValue(new Promise(resolve => { release = resolve; }));
-    const pending = synchronizeCourseThumbnail('metadata-course', 'Metadata Course');
-    db.prepare("UPDATE courses SET thumbnail_data = ? WHERE id = 'metadata-course'").run(Buffer.from('new UI upload'));
+    const pending = synchronizeCourseThumbnail(id, coursePath);
+    db.prepare('UPDATE courses SET thumbnail_data = ? WHERE id = ?').run(Buffer.from('new UI upload'), id);
     release(Buffer.from('processed old local cover'));
     await pending;
-    expect(db.prepare("SELECT thumbnail_data FROM courses WHERE id = 'metadata-course'").get().thumbnail_data.toString()).toBe('new UI upload');
+    expect(db.prepare('SELECT thumbnail_data FROM courses WHERE id = ?').get(id).thumbnail_data.toString()).toBe('new UI upload');
   });
+
   it('stops a full scan after its current course on shutdown', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-scan-stop-'));
-    process.env.CONTENT_DIR = tempDir;
-    fs.mkdirSync(path.join(tempDir, 'Metadata Course'));
-    fs.mkdirSync(path.join(tempDir, 'Z Course'));
+    const root = useTempRoot('sg-scan-stop-');
+    fs.mkdirSync(path.join(root, 'Metadata Course'));
+    fs.mkdirSync(path.join(root, 'Z Course'));
     let release;
     const gate = new Promise(resolve => { release = resolve; });
-    const scan = vi.spyOn(generator, 'generateCourseJson').mockImplementation(async () => {
+    const scan = vi.spyOn(generator, 'generateCourseJson').mockImplementation(async (...args) => {
       await gate;
-      return { id: 'metadata-course', title: 'Test', lessons: [], description: '', category: '', releaseDate: '', thumbnail: '' };
+      return generated('Test')(...args);
     });
     const pending = scanCoursesOnStartup(true, true);
     await Promise.resolve();
@@ -94,17 +123,17 @@ describe('course watcher routing', () => {
     // Restore watcher lifecycle for other tests in the shared module pool.
     await setupFileWatcher().close();
   });
+
   it('coalesces forced scans and preserves metadata edited during generation', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-scan-race-'));
-    process.env.CONTENT_DIR = tempDir;
-    fs.mkdirSync(path.join(tempDir, 'Metadata Course'));
+    const root = useTempRoot('sg-scan-race-');
+    fs.mkdirSync(path.join(root, 'Metadata Course'));
     const db = getDb();
-    db.prepare("INSERT INTO courses (id, title, folder_name, data) VALUES ('metadata-course', 'Before', 'Metadata Course', '{}')").run();
+    const id = insertCourse('Metadata Course', { title: 'Before' });
     let release;
     const gate = new Promise(resolve => { release = resolve; });
-    const scan = vi.spyOn(generator, 'generateCourseJson').mockImplementation(async () => {
+    const scan = vi.spyOn(generator, 'generateCourseJson').mockImplementation(async (...args) => {
       await gate;
-      return { id: 'metadata-course', title: 'Generated', lessons: [], description: '', category: '', releaseDate: '', thumbnail: '' };
+      return generated('Generated')(...args);
     });
     const first = scanCoursesOnStartup(true, true);
     expect(initialScanStatus.inProgress).toBe(true);
@@ -112,85 +141,45 @@ describe('course watcher routing', () => {
     const second = scanCoursesOnStartup(true, true);
     expect(second).toBe(first);
     await Promise.resolve();
-    db.prepare("UPDATE courses SET title = 'Edited during scan' WHERE id = 'metadata-course'").run();
+    db.prepare("UPDATE courses SET title = 'Edited during scan' WHERE id = ?").run(id);
     release();
     await first;
     expect(scan).toHaveBeenCalledTimes(1);
-    expect(db.prepare("SELECT title FROM courses WHERE id = 'metadata-course'").get().title).toBe('Edited during scan');
-  });
-  it('maps nested changes to the owning top-level course', () => {
-    const root = path.resolve('content');
-    const nested = path.join(root, 'Course A', 'Lesson 1', 'video.mp4');
-    expect(topLevelCoursePath(root, nested)).toBe(path.join(root, 'Course A'));
+    expect(db.prepare('SELECT title FROM courses WHERE id = ?').get(id).title).toBe('Edited during scan');
   });
 
-  it('ignores changes outside the content root', () => {
-    const root = path.resolve('content');
-    expect(topLevelCoursePath(root, path.resolve('elsewhere', 'video.mp4'))).toBeNull();
+  it('maps a nested event to the owning top-level course', () => {
+    const root = path.resolve('/content/a');
+    expect(topLevelCoursePath(root, path.join(root, 'Docker', 'Lesson 1', 'video.mp4'))).toBe(path.join(root, 'Docker'));
   });
 
-  it('retains missing courses as unavailable during an empty mount scan', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-watcher-'));
-    process.env.CONTENT_DIR = tempDir;
-    const db = getDb();
-    const id = `stale-${Date.now()}`;
-    db.prepare(`
-      INSERT INTO courses (id, title, folder_name, data)
-      VALUES (?, ?, ?, ?)
-    `).run(id, 'Stale', 'Missing Course', JSON.stringify({ id, title: 'Stale' }));
-
-    await scanCoursesOnStartup(false, true);
-
-    expect(db.prepare('SELECT id, available FROM courses WHERE id = ?').get(id)).toEqual({ id, available: 0 });
-    db.prepare('DELETE FROM courses WHERE id = ?').run(id);
+  it('ignores events outside a root', () => {
+    expect(topLevelCoursePath('/content/a', '/content/b/Docker/video.mp4')).toBeNull();
   });
 
-  it('preserves a legacy course id when the same lossy-name folder is rescanned', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-watcher-legacy-id-'));
-    process.env.CONTENT_DIR = tempDir;
-    fs.mkdirSync(path.join(tempDir, 'C++'));
-    const db = getDb();
-    db.prepare("DELETE FROM courses WHERE id = 'c'").run();
-    db.prepare(`
-      INSERT INTO courses (id, title, folder_name, data)
-      VALUES ('c', 'Original', 'C++', ?)
-    `).run(JSON.stringify({ id: 'c', title: 'Original' }));
+  it('gives the same folder name different stable IDs in different roots', () => {
+    expect(deriveCourseId('a', 'Docker')).not.toBe(deriveCourseId('b', 'Docker'));
+    expect(deriveCourseId('a', 'Docker')).toBe(deriveCourseId('a', 'Docker'));
+  });
 
-    await scanCoursesOnStartup(false, true);
+  it('retains missing courses as unavailable during an empty root scan', async () => {
+    useTempRoot('sg-watcher-');
+    const id = insertCourse('Missing Course', { title: 'Stale' });
 
-    expect(db.prepare("SELECT title, folder_name FROM courses WHERE id = 'c'").get())
-      .toEqual({ title: 'Original', folder_name: 'C++' });
+    expect(await scanCoursesOnStartup(false, true)).toBe(true);
+
+    expect(getDb().prepare('SELECT id, available FROM courses WHERE id = ?').get(id)).toEqual({ id, available: 0 });
   });
 
   it('preserves intentionally blank metadata during a normal rescan', async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sg-watcher-empty-metadata-'));
-    process.env.CONTENT_DIR = tempDir;
-    fs.mkdirSync(path.join(tempDir, 'Metadata Course'));
-    const db = getDb();
-    db.prepare(`
-      INSERT INTO courses (id, title, description, category, release_date, folder_name, data)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      'metadata-course',
-      'Metadata Course',
-      '',
-      '',
-      '',
-      'Metadata Course',
-      JSON.stringify({
-        id: 'metadata-course',
-        title: 'Metadata Course',
-        description: '',
-        category: '',
-        releaseDate: '',
-        lessons: []
-      })
-    );
+    const root = useTempRoot('sg-watcher-empty-metadata-');
+    fs.mkdirSync(path.join(root, 'Metadata Course'));
+    const id = insertCourse('Metadata Course', { description: '', category: '', release_date: '' });
 
-    await scanCoursesOnStartup(false, true);
+    expect(await scanCoursesOnStartup(false, true)).toBe(true);
 
-    expect(db.prepare(`
-      SELECT description, category, release_date FROM courses WHERE id = 'metadata-course'
-    `).get()).toEqual({ description: '', category: '', release_date: '' });
+    expect(getDb().prepare(`
+      SELECT description, category, release_date FROM courses WHERE id = ?
+    `).get(id)).toEqual({ description: '', category: '', release_date: '' });
   });
 });

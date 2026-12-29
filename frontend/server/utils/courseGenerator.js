@@ -9,9 +9,19 @@ import {
   VIDEO_EXTENSIONS
 } from './courseHelpers';
 import { applyCourseJsonOverride } from './courseJsonOverride.js';
+import { pathIsWithin } from './contentRoots.js';
 
 function isVideoFile(name) {
   return VIDEO_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
+async function safeFile(coursePath, candidate) {
+  try {
+    const [root, target] = await Promise.all([fs.promises.realpath(coursePath), fs.promises.realpath(candidate)]);
+    return pathIsWithin(root, target);
+  } catch {
+    return false;
+  }
 }
 
 function stripVideoExt(name) {
@@ -20,7 +30,7 @@ function stripVideoExt(name) {
 
 // Both the course root and lesson folders have already been listed. Avoid
 // an extra filesystem request per video, particularly on network shares.
-async function videosInFolder(folder, entries) {
+async function videosInFolder(coursePath, folder, entries) {
   const subtitles = new Set(entries
     .filter(entry => !entry.isDirectory() && entry.name.toLowerCase().endsWith('.srt'))
     .map(entry => entry.name));
@@ -30,6 +40,9 @@ async function videosInFolder(folder, entries) {
   const videos = [];
   for (const entry of entries) {
     if (entry.isDirectory() || !isVideoFile(entry.name)) continue;
+    // Lesson folders are real directories, so only a symlinked file can
+    // point outside the course.
+    if (entry.isSymbolicLink() && !await safeFile(coursePath, path.join(folder, entry.name))) continue;
     const base = stripVideoExt(entry.name);
     const video = { title: base.replace(/_/g, ' '), file: entry.name };
     const sibling = base + '.srt';
@@ -60,7 +73,7 @@ export const generateLessonsFromFolder = async (coursePath) => {
   const lessonDirs = items
     .filter((item) => item.isDirectory())
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
-  const introVideos = await videosInFolder(coursePath, items);
+  const introVideos = await videosInFolder(coursePath, coursePath, items);
   if (introVideos.length) {
     lessons.push({
       id: 'main-content',
@@ -75,7 +88,7 @@ export const generateLessonsFromFolder = async (coursePath) => {
   for (const lessonDir of lessonDirs) {
     const lessonPath = path.join(coursePath, lessonDir.name);
     const lessonEntries = await fs.promises.readdir(lessonPath, { withFileTypes: true });
-    const lessonVideos = await videosInFolder(lessonPath, lessonEntries);
+    const lessonVideos = await videosInFolder(coursePath, lessonPath, lessonEntries);
 
     if (lessonVideos.length > 0) {
       // Keep old non-empty lesson IDs so existing progress remains attached.
@@ -92,8 +105,6 @@ export const generateLessonsFromFolder = async (coursePath) => {
       }
       usedLessonIds.add(lessonId);
 
-      lessonVideos.sort((a, b) => naturalSort(a, b));
-
       lessons.push({
         id: lessonId,
         title: lessonDir.name,
@@ -109,8 +120,8 @@ export const generateLessonsFromFolder = async (coursePath) => {
 
 // Generate course metadata from folder structure, then layer course.json
 // overrides on top so the operator's intent wins over auto-detection.
-export const generateCourseJson = async (courseDir, coursePath) => {
-  const courseId = generateCourseId(courseDir);
+export const generateCourseJson = async (courseDir, coursePath, courseId) => {
+  if (!courseId) throw new Error('A scanner-assigned course ID is required');
   const lessons = await generateLessonsFromFolder(coursePath);
 
   const autoDetected = {

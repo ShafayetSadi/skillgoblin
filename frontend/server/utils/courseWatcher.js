@@ -1,377 +1,173 @@
-import fs from 'fs';
-import { recordScanError } from './scanDiagnostics.js';
-import path from 'path';
+import fs from 'node:fs';
+import path from 'node:path';
 import chokidar from 'chokidar';
-import { getContentDir, generateCourseId, VIDEO_EXTENSIONS } from './courseHelpers';
-import { generateCourseJson } from './courseGenerator';
-import { saveCourseToDb, removeCourseFromDb, getCoursesWithDirectories } from './courseDatabase';
-import { getDb } from './db';
-import {
-  readAndProcessThumbnail,
-  getCourseRootPath,
-  findLocalThumbnailPath,
-  extractFrameThumbnail,
-} from './thumbnailUtils';
+import { recordScanError } from './scanDiagnostics.js';
+import { parseContentRoots, synchronizeContentRoots, findOwningRoot } from './contentRoots.js';
+import { deriveCourseId } from './courseIdentity.js';
+import { generateCourseJson } from './courseGenerator.js';
+import { saveCourseToDb, markCourseUnavailable, getCoursesWithDirectories } from './courseDatabase.js';
+import { getDb } from './db.js';
+import { readAndProcessThumbnail, findLocalThumbnailPath, extractFrameThumbnail } from './thumbnailUtils.js';
+import { VIDEO_EXTENSIONS } from './courseHelpers.js';
 import { readCourseJson, ALLOWED } from './courseJsonOverride.js';
 
-// Read just the keys of course.json so we know which fields the operator
-// pinned. Returns an empty Set on any read/parse failure so the caller treats
-// the course as "no pinned fields."
-function readCourseJsonKeys(courseDirPath) {
-  const parsed = readCourseJson(courseDirPath);
-  if (!parsed) return new Set();
-  const pinned = new Set();
-  for (const key of ALLOWED) {
-    if (key in parsed && typeof parsed[key] === 'string') {
-      pinned.add(key);
-    }
-  }
-  return pinned;
-}
-
-// Status tracking for initial scan
 export const initialScanStatus = {
-  inProgress: false,
-  complete: false,
-  totalCourses: 0,
-  processedCourses: 0,
-  startTime: null,
-  endTime: null,
-  error: null,
-  preserveMetadata: true
+  inProgress: false, complete: false, totalCourses: 0, processedCourses: 0,
+  totalRoots: 0, processedRoots: 0, startTime: null, endTime: null,
+  error: null, preserveMetadata: true
 };
 
 export function topLevelCoursePath(contentDir, changedPath) {
   const root = path.resolve(contentDir);
-  const candidate = path.resolve(changedPath);
-  const relative = path.relative(root, candidate);
+  const relative = path.relative(root, path.resolve(changedPath));
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
-  const firstSegment = relative.split(path.sep)[0];
-  return firstSegment ? path.join(root, firstSegment) : null;
+  const first = relative.split(path.sep)[0];
+  return first ? path.join(root, first) : null;
 }
 
-// Resolve the absolute path of a course's first video by walking the lesson
-// tree the generator produced. Used by the frame-extract thumbnail fallback
-// when neither a local asset nor a cached DB blob is available.
-function resolveFirstVideoPath(courseRoot, courseData) {
-  if (!courseRoot || !courseData?.lessons?.length) return null;
-  for (const lesson of courseData.lessons) {
-    const videos = lesson?.videos;
-    if (!Array.isArray(videos) || videos.length === 0) continue;
-    const file = videos[0]?.file;
-    if (!file || typeof file !== 'string') continue;
-    return path.join(courseRoot, lesson.folder || '', file);
+function jsonPinnedFields(coursePath) {
+  const parsed = readCourseJson(coursePath);
+  if (!parsed) return new Set();
+  return new Set(ALLOWED.filter(key => key in parsed && typeof parsed[key] === 'string'));
+}
+
+function firstVideoPath(coursePath, courseData) {
+  for (const lesson of courseData.lessons || []) {
+    const video = lesson.videos?.[0];
+    if (video?.file) return path.join(coursePath, lesson.folder || '', video.file);
   }
   return null;
 }
 
-// Function to synchronize thumbnail between filesystem and database.
-// `courseData` is optional — passing it lets the function fall back to a
-// frame-extract from the first video when no operator-supplied cover art
-// exists. Callers that don't have courseData (e.g. a generic refresh path)
-// just lose the frame-extract fallback, which degrades to "no thumbnail."
-export async function synchronizeCourseThumbnail(courseId, courseFolderName, courseData = null) {
-  if (!courseId || !courseFolderName) {
-    console.error('synchronizeCourseThumbnail: courseId and courseFolderName are required.');
-    return;
-  }
-
-  const db = getDb();
-  const courseRoot = getCourseRootPath(courseFolderName);
-
-  // Plex-style asset detection: thumbnail.* / cover.* / poster.* / folder.*
-  // in priority order. Returning null means none exist on disk.
-  const localThumbnailPath = findLocalThumbnailPath(courseRoot);
-
+// Content roots are read-only inputs: the DB blob is the only thumbnail we
+// write. Updates compare-and-swap on the blob read at entry so a UI upload
+// made while a cover image is being processed is never overwritten.
+export async function synchronizeCourseThumbnail(courseId, coursePath, courseData = null) {
   try {
-    const courseResult = db.prepare('SELECT thumbnail_data FROM courses WHERE id = ?').get(courseId);
-    const dbThumbnailData = courseResult ? courseResult.thumbnail_data : null;
-
-    // Read the local thumbnail by attempt rather than by existsSync-then-act.
-    // ENOENT means it doesn't exist (a normal state, not an error); any other
-    // failure propagates to the outer catch. This buffer-or-null pattern
-    // eliminates the TOCTOU window between an upfront fs.existsSync sample
-    // and the later read/write that CodeQL flagged twice (#30, #134).
-    let localFileBuffer = null;
-    if (localThumbnailPath) {
-      try {
-        localFileBuffer = fs.readFileSync(localThumbnailPath);
-      } catch (readError) {
-        if (readError.code !== 'ENOENT') throw readError;
-      }
+    const db = getDb();
+    const localPath = findLocalThumbnailPath(coursePath);
+    const current = db.prepare('SELECT thumbnail_data FROM courses WHERE id=?').get(courseId)?.thumbnail_data ?? null;
+    let localBuffer = null;
+    if (localPath) {
+      try { localBuffer = fs.readFileSync(localPath); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
-
-    // Case 1: DB thumbnail_data is NULL and a local asset exists.
-    if (!dbThumbnailData && localFileBuffer) {
-      const processedLocalBuffer = await readAndProcessThumbnail(localThumbnailPath, localFileBuffer);
-      if (processedLocalBuffer) {
-        db.prepare('UPDATE courses SET thumbnail_data = ? WHERE id = ? AND thumbnail_data IS ?').run(processedLocalBuffer, courseId, dbThumbnailData);
+    if (localBuffer) {
+      // Only operator-dropped cover art (cover.jpg, poster.png, ...) displaces
+      // an existing blob; a thumbnail.png keeps edit-process-wins semantics.
+      const operatorAuthored = path.basename(localPath) !== 'thumbnail.png';
+      if (current && !operatorAuthored) return;
+      const processed = await readAndProcessThumbnail(localPath, localBuffer);
+      if (processed && (!current || !processed.equals(current))) {
+        db.prepare('UPDATE courses SET thumbnail_data=? WHERE id=? AND thumbnail_data IS ?').run(processed, courseId, current);
       }
-    }
-    // Case 2: DB thumbnail_data is NULL and no local asset.
-    // Try to derive one from the first video at the 10% mark. Frame-extract
-    // failures (missing ffmpeg, corrupt video, ...) silently degrade to "no
-    // thumbnail" — the UI's letter-fallback handles that branch already.
-    else if (!dbThumbnailData && !localFileBuffer) {
-      const firstVideoPath = resolveFirstVideoPath(courseRoot, courseData);
-      if (firstVideoPath) {
-        const frameBuffer = await extractFrameThumbnail(firstVideoPath);
-        if (frameBuffer) {
-          db.prepare('UPDATE courses SET thumbnail_data = ? WHERE id = ? AND thumbnail_data IS NULL').run(frameBuffer, courseId);
-        }
-      }
-    }
-    // Case 3: DB thumbnail_data is NOT NULL and no local asset.
-    // Write the DB blob back to thumbnail.png so the operator sees a file in
-    // the course folder. Uses the canonical name (thumbnail.png) so a
-    // round-trip never overwrites a user-supplied cover.jpg / poster.png.
-    else if (dbThumbnailData && !localFileBuffer) {
-      const writeBackPath = path.join(courseRoot, 'thumbnail.png');
-      try {
-        // mkdirSync with recursive:true is idempotent — no exists-check needed.
-        // Never recreate a removed or disconnected course directory.
-        // 'wx' flag: atomic create-only-if-not-exists. EEXIST means a
-        // concurrent process created the file between our read attempt
-        // above and this write — their file is already a thumbnail, so
-        // leave it.
-        fs.writeFileSync(writeBackPath, dbThumbnailData, { flag: 'wx' });
-      } catch (writeError) {
-        if (writeError.code !== 'EEXIST') {
-          console.error(`[${courseId}] Error writing DB thumbnail to ${writeBackPath}:`, writeError);
-        }
-      }
-    }
-    // Case 4: DB thumbnail_data is NOT NULL and a local asset exists.
-    // If the operator dropped one of the named cover-art conventions
-    // (cover.jpg / poster.png / folder.jpg / ...), prefer it over whatever
-    // is in the DB — that's the "I imported the course, then added a cover
-    // later, rescanned, and expected it to win" flow. We only ever write
-    // back to thumbnail.png ourselves, so a thumbnail.png on disk is the
-    // round-tripped DB blob and stays under the existing edit-process-wins
-    // semantics (admin uploads via the UI keep their precedence there).
-    else if (dbThumbnailData && localFileBuffer) {
-      const localName = path.basename(localThumbnailPath);
-      // Case-sensitive comparison: the only filename we ever round-trip from
-      // DB to disk is exactly `thumbnail.png`. Any other casing or basename
-      // (`Thumbnail.png`, `cover.jpg`, `Poster.PNG`, ...) means an operator
-      // dropped the file in by hand.
-      const isOperatorAuthored = localName !== 'thumbnail.png';
-      const differs = !localFileBuffer.equals(dbThumbnailData);
-      if (isOperatorAuthored && differs) {
-        const processedLocalBuffer = await readAndProcessThumbnail(localThumbnailPath, localFileBuffer);
-        if (processedLocalBuffer) {
-          db.prepare('UPDATE courses SET thumbnail_data = ? WHERE id = ? AND thumbnail_data IS ?').run(processedLocalBuffer, courseId, dbThumbnailData);
-        }
-      }
-      // Otherwise: round-tripped thumbnail.png whose contents diverged from
-      // the DB blob (e.g. admin-uploaded after the file was already on disk).
-      // Keep DB-as-authority; the edit process is the source of truth.
+    } else if (!current) {
+      const videoPath = courseData && firstVideoPath(coursePath, courseData);
+      const generated = videoPath ? await extractFrameThumbnail(videoPath) : null;
+      if (generated) db.prepare('UPDATE courses SET thumbnail_data=? WHERE id=? AND thumbnail_data IS NULL').run(generated, courseId);
     }
   } catch (error) {
-    console.error(`Error synchronizing thumbnail for course ${courseId} (${courseFolderName}):`, error);
+    recordScanError(coursePath, error);
+    console.error(`Error synchronizing thumbnail for course ${courseId} (${coursePath}):`, error);
   }
 }
 
-// Process new or changed course directories without preserving metadata:
-// any cached thumbnail blob is cleared so synchronizeCourseThumbnail
-// re-derives it from disk (or a video frame).
-const processCourseDirectory = async (courseDirPath) => {
-  try {
-    const courseDir = path.basename(courseDirPath);
-
-    // Only scan directory structure to get basic course info
-    const courseData = await generateCourseJson(courseDir, courseDirPath);
-    if (!fs.statSync(courseDirPath).isDirectory()) throw new Error('Course path is not a directory');
-    const existingByFolder = getDb()
-      .prepare('SELECT id FROM courses WHERE folder_name = ?')
-      .get(courseDir);
-    if (courseData && existingByFolder?.id) courseData.id = existingByFolder.id;
-
-    if (courseData) {
-      const result = saveCourseToDb(courseData, courseDir);
-      if (result.error) {
-        recordScanError(courseDir, result.error);
-        console.error(`Failed to save course ${courseDir} to database: ${result.error}`);
-        return { success: false };
-      }
-      const db = getDb();
-      db.prepare('UPDATE courses SET thumbnail_data = NULL WHERE id = ?').run(courseData.id);
-
-      // After saving basic course data, synchronize the thumbnail
-      await synchronizeCourseThumbnail(courseData.id, courseDir, courseData);
-      return { success: true, courseId: courseData.id };
-    }
-  } catch (error) {
-    if (error.code === 'ENOENT' && !fs.existsSync(courseDirPath)) removeCourseFromDb(path.basename(courseDirPath));
-    recordScanError(courseDirPath, error);
-    console.error(`Error processing course directory ${courseDirPath}:`, error);
+async function processCourse(root, relativePath, preserveMetadata = true) {
+  const coursePath = path.join(root.canonicalPath, relativePath);
+  const courseId = deriveCourseId(root.id, relativePath);
+  const generated = await generateCourseJson(path.basename(relativePath), coursePath, courseId);
+  if (!fs.statSync(coursePath).isDirectory()) throw new Error('Course path is not a directory');
+  const db = getDb();
+  // Read after directory traversal: admin edits made during the await must survive.
+  const existing = db.prepare(`SELECT title, description, category, release_date FROM courses WHERE id=?`).get(courseId);
+  let courseData = generated;
+  if (preserveMetadata && existing) {
+    const pinned = jsonPinnedFields(coursePath);
+    courseData = {
+      ...generated,
+      title: pinned.has('title') ? generated.title : (existing.title ?? generated.title),
+      description: pinned.has('description') ? generated.description : (existing.description ?? generated.description),
+      category: pinned.has('category') ? generated.category : (existing.category ?? generated.category),
+      releaseDate: pinned.has('releaseDate') ? generated.releaseDate : (existing.release_date ?? generated.releaseDate)
+    };
   }
-  return { success: false };
-};
+  const result = saveCourseToDb(courseData, { rootId: root.id, relativePath });
+  if (result.error) throw new Error(result.error);
+  if (!preserveMetadata) db.prepare('UPDATE courses SET thumbnail_data=NULL WHERE id=?').run(courseId);
+  await synchronizeCourseThumbnail(courseId, coursePath, courseData);
+  return courseId;
+}
 
-// Custom processing for preserving metadata
-const processCourseDirWithMetadataPreservation = async (courseDirPath) => {
+// Missing folders are recoverable: hide the course but never delete its
+// metadata or progress.
+function handleCourseError(root, relativePath, error) {
+  const coursePath = path.join(root.canonicalPath, relativePath);
+  if (error.code === 'ENOENT' && !fs.existsSync(coursePath)) markCourseUnavailable(root.id, relativePath);
+  recordScanError(`${root.id}:${relativePath}`, error);
+  console.error(`Error processing course ${root.id}:${relativePath}:`, error);
+}
+
+function discoverRoot(root) {
+  return fs.readdirSync(root.canonicalPath, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith('.'))
+    .map(entry => entry.name);
+}
+
+const runFullScan = async (preserveMetadata = true) => {
+  initialScanStatus.inProgress = true;
+  initialScanStatus.complete = false;
+  initialScanStatus.startTime = Date.now();
+  initialScanStatus.processedCourses = 0;
+  initialScanStatus.processedRoots = 0;
+  initialScanStatus.error = null;
+  initialScanStatus.preserveMetadata = preserveMetadata;
   try {
-    const courseDir = path.basename(courseDirPath);
-    const courseId = generateCourseId(courseDir);
-
-    const courseData = await generateCourseJson(courseDir, courseDirPath);
-    if (!fs.statSync(courseDirPath).isDirectory()) throw new Error('Course path is not a directory');
-    // Read after directory traversal: admin edits made during the await must survive.
-    const existingCourseResult = getDb().prepare('SELECT * FROM courses WHERE folder_name = ? OR id = ? ORDER BY CASE WHEN folder_name = ? THEN 0 ELSE 1 END LIMIT 1').get(courseDir, courseId, courseDir);
-
-    if (existingCourseResult && courseData) {
-      courseData.id = existingCourseResult.id;
-    }
-
-    if (existingCourseResult && courseData) {
-      // course.json (already applied inside generateCourseJson) is the source of
-      // truth when present. DB-preserved metadata is the fallback for fields that
-      // the operator did NOT pin in course.json.
-      const jsonPinned = readCourseJsonKeys(courseDirPath);
-
-      const updatedCourseData = {
-        ...courseData,
-        title: jsonPinned.has('title')
-          ? courseData.title
-          : (existingCourseResult.title ?? courseData.title),
-        description: jsonPinned.has('description')
-          ? courseData.description
-          : (existingCourseResult.description ?? courseData.description),
-        category: jsonPinned.has('category')
-          ? courseData.category
-          : (existingCourseResult.category ?? courseData.category),
-        releaseDate: jsonPinned.has('releaseDate')
-          ? courseData.releaseDate
-          : (existingCourseResult.release_date ?? courseData.releaseDate),
-      };
-
-      // saveCourseToDb does not accept a third "preserveMetadata" arg —
-      // its UPDATE statement already excludes thumbnail_data so existing
-      // blob data survives unchanged. synchronizeCourseThumbnail handles
-      // the actual data sync afterwards.
-      const result = saveCourseToDb(updatedCourseData, courseDir);
-      if (result.error) {
-        recordScanError(courseDir, result.error);
-        console.error(`Failed to save course ${courseDir} to database: ${result.error}`);
-        return;
-      }
-      // After saving/updating course data, synchronize the thumbnail
-      await synchronizeCourseThumbnail(updatedCourseData.id, courseDir, updatedCourseData);
-
-    } else if (courseData) {
-      // New course or no existing metadata to preserve, treat as new
-      // saveCourseToDb's INSERT branch sets thumbnail_data to NULL initially.
-      const result = saveCourseToDb(courseData, courseDir);
-      if (result.error) {
-        recordScanError(courseDir, result.error);
-        console.error(`Failed to save course ${courseDir} to database: ${result.error}`);
-        return;
-      }
-      // After saving basic course data, synchronize the thumbnail
-      await synchronizeCourseThumbnail(courseData.id, courseDir, courseData);
-    } else {
-      console.warn(`Could not generate course data for ${courseDir} during metadata preservation.`);
-    }
-  } catch (error) {
-    if (error.code === 'ENOENT' && !fs.existsSync(courseDirPath)) removeCourseFromDb(path.basename(courseDirPath));
-    recordScanError(courseDirPath, error);
-    console.error(`Error in processCourseDirWithMetadataPreservation for ${courseDirPath}:`, error);
-  }
-};
-
-// Handle course directory removal
-const handleCourseDirectoryRemoval = (dirPath) => {
-  try {
-    const courseDir = path.basename(dirPath);
-    const contentDir = getContentDir();
-    
-    // Check if this is a course directory (parent should be content)
-    if (path.dirname(dirPath) === contentDir) {
-      console.log(`Course directory removed: ${courseDir}`);
-      removeCourseFromDb(courseDir);
-    }
-  } catch (error) {
-    console.error(`Error handling course directory removal: ${error.message}`);
-  }
-};
-
-// Function to scan courses on startup
-const runFullScan = async (forceRescan = false, preserveMetadata = true) => {
-  try {
-    // Set initial scan status for a full scan
-    initialScanStatus.inProgress = true;
-    initialScanStatus.complete = false;
-    initialScanStatus.startTime = Date.now();
-    initialScanStatus.processedCourses = 0;
-    initialScanStatus.error = null;
-    initialScanStatus.preserveMetadata = preserveMetadata;
-    
-    console.log(`Beginning course scan of ${getContentDir()} with preserveMetadata=${preserveMetadata}...`);
-    const contentDir = getContentDir();
-    const courseDirs = fs.readdirSync(contentDir, { withFileTypes: true })
-      .filter(dirent => dirent.isDirectory())
-      .filter(dirent => !dirent.name.startsWith('.')) // Ignore directories starting with a dot (like .Recycle.Bin)
-      .map(dirent => dirent.name);
-
-    initialScanStatus.totalCourses = courseDirs.length;
-
-    for (const courseDir of courseDirs) {
-      if (stopping) return false;
-      const courseDirPath = path.join(contentDir, courseDir);
-      try {
-        if (preserveMetadata) {
-          // Custom processing for preserving metadata, passing the array
-          await processCourseDirWithMetadataPreservation(courseDirPath);
-        } else {
-          // Standard processing that resets metadata
-          await processCourseDirectory(courseDirPath);
+    const roots = parseContentRoots();
+    const db = getDb();
+    synchronizeContentRoots(db, roots);
+    const discovered = roots.map(root => ({ root, courses: discoverRoot(root) }));
+    initialScanStatus.totalRoots = roots.length;
+    initialScanStatus.totalCourses = discovered.reduce((sum, item) => sum + item.courses.length, 0);
+    const seen = new Set();
+    for (const { root, courses } of discovered) {
+      for (const relativePath of courses) {
+        if (stopping) return false;
+        seen.add(`${root.id}\0${relativePath}`);
+        try {
+          await processCourse(root, relativePath, preserveMetadata);
+        } catch (error) {
+          handleCourseError(root, relativePath, error);
         }
-        
-        initialScanStatus.processedCourses++;
-      } catch (error) {
-        console.error(`Error processing course directory ${courseDir}:`, error);
+        initialScanStatus.processedCourses += 1;
+      }
+      initialScanStatus.processedRoots += 1;
+    }
+    if (stopping) return false;
+    for (const course of getCoursesWithDirectories(db)) {
+      if (!seen.has(`${course.content_root_id}\0${course.relative_path}`)) {
+        markCourseUnavailable(course.content_root_id, course.relative_path, db);
       }
     }
-    
-    if (stopping) return false;
-    // Clean up courses that no longer exist in the filesystem
-    await cleanupRemovedCourses(courseDirs);
-    
-    // Finalize scan status
     initialScanStatus.complete = true;
-    initialScanStatus.inProgress = false;
     initialScanStatus.endTime = Date.now();
-    const duration = (initialScanStatus.endTime - initialScanStatus.startTime) / 1000;
-    console.log(`Course scan completed in ${duration.toFixed(2)} seconds. Processed ${initialScanStatus.processedCourses} of ${initialScanStatus.totalCourses} courses.`);
-    
     return true;
   } catch (error) {
     console.error('Error during course scan:', error);
     recordScanError('(library)', error);
-    if (error.code === 'ENOENT') getDb().prepare('UPDATE courses SET available = 0').run();
     initialScanStatus.error = error.message || 'Unknown error during scan';
-    initialScanStatus.inProgress = false;
     initialScanStatus.complete = false;
     return false;
   }
 };
 
-
-// Missing folders are recoverable. Never delete their metadata or progress.
-const cleanupRemovedCourses = (existingCourseDirs) => {
-  const present = new Set(existingCourseDirs);
-  for (const course of getCoursesWithDirectories()) {
-    if (!present.has(course.folder_name)) removeCourseFromDb(course.folder_name);
-  }
-};
-
+const DEBOUNCE_MS = 2000;
 let queue = Promise.resolve();
 let fullScan = null;
 let stopping = false;
-const pendingAddDirTimers = new Map();
+const pendingTimers = new Map();
 const pendingCourses = new Set();
 const watchers = new Set();
+
 export function getWatcherConfiguration() {
   const watcher = [...watchers].find(instance => !instance.closed);
   if (!watcher) return { watcherMode: 'disabled', watcherIntervalMs: 0 };
@@ -387,13 +183,18 @@ function enqueue(work) {
   queue = result.catch(error => recordScanError('(queue)', error));
   return result;
 }
+
+// Scans and watcher events share one queue; concurrent scan requests
+// coalesce onto the scan already queued or running.
 export const scanCoursesOnStartup = (forceRescan = false, preserveMetadata = true) => {
   if (fullScan) return fullScan;
   if (stopping) return Promise.resolve(false);
   initialScanStatus.inProgress = true;
   initialScanStatus.complete = false;
   initialScanStatus.error = null;
-  fullScan = enqueue(() => runFullScan(forceRescan, preserveMetadata)).finally(() => { fullScan = null; initialScanStatus.inProgress = false; });
+  fullScan = enqueue(() => runFullScan(preserveMetadata))
+    .then(result => result ?? false)
+    .finally(() => { fullScan = null; initialScanStatus.inProgress = false; });
   return fullScan;
 };
 
@@ -422,50 +223,74 @@ function ignoreLibraryPath(filename, stats) {
 export const setupFileWatcher = (pollingInterval) => {
   if (pollingInterval === 0) return null;
   stopping = false;
-  const contentDir = getContentDir();
-  const interval = pollingInterval ?? 60000;
-  const watcher = chokidar.watch(contentDir, {
-    ignored: ignoreLibraryPath, persistent: true, ignoreInitial: true,
-    // The generator reads root videos and one level of lesson folders.
-    depth: 2,
-    // Chokidar otherwise polls videos/images every 300 ms, independently of
-    // interval, which overwhelms large libraries on Unraid user shares.
-    usePolling: pollingInterval !== undefined, interval, binaryInterval: interval
-  });
-  watchers.add(watcher);
-  const scheduleRescan = changedPath => {
-    if (stopping) return;
-    const coursePath = topLevelCoursePath(contentDir, changedPath);
-    if (!coursePath) return;
-    clearTimeout(pendingAddDirTimers.get(coursePath));
-    pendingAddDirTimers.set(coursePath, setTimeout(() => {
-      pendingAddDirTimers.delete(coursePath);
-      if (pendingCourses.has(coursePath)) return;
-      pendingCourses.add(coursePath);
-      enqueue(async () => {
-        // Remove before processing so a change during the await queues another pass.
-        pendingCourses.delete(coursePath);
-        try {
-          const stat = await fs.promises.stat(coursePath);
-          if (stat.isDirectory()) await processCourseDirWithMetadataPreservation(coursePath);
-        } catch (error) {
-          if (error.code === 'ENOENT') handleCourseDirectoryRemoval(coursePath);
-          else recordScanError(coursePath, error);
-        }
-      });
-    }, 2000));
-  };
-  for (const event of ['add', 'change', 'unlink', 'addDir', 'unlinkDir']) watcher.on(event, scheduleRescan);
-  watcher.on('error', error => {
+  try {
+    const roots = parseContentRoots();
+    const interval = pollingInterval ?? 60000;
+    const watcher = chokidar.watch(roots.map(root => root.canonicalPath), {
+      ignored: ignoreLibraryPath, persistent: true, ignoreInitial: true,
+      followSymlinks: false,
+      // The generator reads root videos and one level of lesson folders.
+      depth: 2,
+      // Chokidar otherwise polls videos/images every 300 ms, independently of
+      // interval, which overwhelms large libraries on Unraid user shares.
+      usePolling: pollingInterval !== undefined, interval, binaryInterval: interval
+    });
+    watchers.add(watcher);
+    const processChange = async (root, relativePath, coursePath) => {
+      try {
+        fs.accessSync(root.canonicalPath, fs.constants.R_OK | fs.constants.X_OK);
+      } catch {
+        getDb().prepare('UPDATE content_roots SET is_available=0, updated_at=CURRENT_TIMESTAMP WHERE id=?').run(root.id);
+        return;
+      }
+      getDb().prepare(`
+        UPDATE content_roots SET is_available=1, last_seen_at=CURRENT_TIMESTAMP,
+          updated_at=CURRENT_TIMESTAMP WHERE id=? AND is_configured=1
+      `).run(root.id);
+      try {
+        if (fs.lstatSync(coursePath).isDirectory()) await processCourse(root, relativePath, true);
+        else markCourseUnavailable(root.id, relativePath);
+      } catch (error) {
+        handleCourseError(root, relativePath, error);
+      }
+    };
+    const schedule = (changedPath) => {
+      if (stopping) return;
+      const root = findOwningRoot(roots, changedPath);
+      if (!root) return;
+      const coursePath = topLevelCoursePath(root.canonicalPath, changedPath);
+      if (!coursePath) return;
+      const relativePath = path.relative(root.canonicalPath, coursePath);
+      const key = `${root.id}\0${relativePath}`;
+      clearTimeout(pendingTimers.get(key));
+      pendingTimers.set(key, setTimeout(() => {
+        pendingTimers.delete(key);
+        if (pendingCourses.has(key)) return;
+        pendingCourses.add(key);
+        enqueue(async () => {
+          // Remove before processing so a change during the await queues another pass.
+          pendingCourses.delete(key);
+          await processChange(root, relativePath, coursePath);
+        });
+      }, DEBOUNCE_MS));
+    };
+    for (const eventName of ['add', 'change', 'unlink', 'addDir', 'unlinkDir']) watcher.on(eventName, schedule);
+    watcher.on('error', error => {
+      recordScanError('(watcher)', error);
+      console.error('Library watcher failed. Rescan manually or configure CHOKIDAR_POLLING_INTERVAL.', error.message);
+    });
+    return watcher;
+  } catch (error) {
     recordScanError('(watcher)', error);
-    console.error('Library watcher failed. Rescan manually or configure CHOKIDAR_POLLING_INTERVAL.', error.message);
-  });
-  return watcher;
+    console.error('Error setting up course watcher:', error);
+    return null;
+  }
 };
+
 export async function closeCourseWatchers() {
   stopping = true;
-  for (const timer of pendingAddDirTimers.values()) clearTimeout(timer);
-  pendingAddDirTimers.clear();
+  for (const timer of pendingTimers.values()) clearTimeout(timer);
+  pendingTimers.clear();
   pendingCourses.clear();
   await Promise.all([...watchers].map(watcher => watcher.close()));
   watchers.clear();

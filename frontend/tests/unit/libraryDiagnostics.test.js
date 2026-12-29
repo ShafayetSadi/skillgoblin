@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import initial from '../../server/migrations/001_initial.js';
 import availability from '../../server/migrations/007_library_availability.js';
+import contentRoots from '../../server/migrations/008_content_roots.js';
 import { saveCourseToDb } from '../../server/utils/courseDatabase.js';
 import { queryCourseCatalog } from '../../server/utils/courseCatalog.js';
 import { recordScanError, getScanErrors } from '../../server/utils/scanDiagnostics.js';
@@ -15,9 +16,9 @@ describe('library catalog and diagnostics', () => {
   it('paginates metadata without parsing course trees and restores availability', () => {
     const db = new Database(':memory:');
     try {
-      initial.up(db); availability.up(db);
+      initial.up(db); availability.up(db); contentRoots.up(db);
       for (const [id, category] of [['a', 'Art'], ['b', 'Code'], ['c', 'Code']]) {
-        expect(saveCourseToDb({ id, title: id, category, description: '', thumbnail: '', releaseDate: '', lessons: [{ id: 'lesson', videos: [{ id: `stable-${id}`, file: 'v.mp4' }] }] }, id, db).success).toBe(true);
+        expect(saveCourseToDb({ id, title: id, category, description: '', thumbnail: '', releaseDate: '', lessons: [{ id: 'lesson', videos: [{ id: `stable-${id}`, file: 'v.mp4' }] }] }, { rootId: 'test', relativePath: id }, db).success).toBe(true);
       }
       db.prepare("UPDATE courses SET available = 0 WHERE id = 'c'").run();
       db.prepare("UPDATE courses SET data = 'invalid json' WHERE id = 'b'").run();
@@ -30,8 +31,10 @@ describe('library catalog and diagnostics', () => {
       db.prepare("UPDATE courses SET title = 'ŽLTÝ kurz', data = ? WHERE id = 'a'").run(JSON.stringify({ lastUpdate: 123456789 }));
       const unicode = queryCourseCatalog(db, { search: 'žltý' });
       expect(unicode.items[0]).toMatchObject({ id: 'a', lastUpdate: 123456789 });
-      saveCourseToDb({ id: 'c', title: 'Returned', category: 'Code', description: '', thumbnail: '', releaseDate: '', lessons: [] }, 'c', db);
+      saveCourseToDb({ id: 'c', title: 'Returned', category: 'Code', description: '', thumbnail: '', releaseDate: '', lessons: [] }, { rootId: 'test', relativePath: 'c' }, db);
       expect(db.prepare("SELECT available FROM courses WHERE id = 'c'").get().available).toBe(1);
+      db.prepare("UPDATE content_roots SET is_available = 0 WHERE id = 'test'").run();
+      expect(queryCourseCatalog(db).totalItems).toBe(0);
     } finally { db.close(); }
   });
   it('bounds diagnostic history and messages', () => {
@@ -50,20 +53,18 @@ describe('library catalog and diagnostics', () => {
     fs.mkdirSync(path.join(root, 'Course'));
     const file = path.join(root, 'Course', 'video.mp4');
     fs.writeFileSync(file, 'test');
-    const previous = process.env.CONTENT_DIR; process.env.CONTENT_DIR = root;
     const stat = fs.statSync;
     const spy = vi.spyOn(fs, 'statSync').mockImplementation((candidate, ...args) => {
       if (candidate === file) throw Object.assign(new Error('File changed'), { code });
       return stat(candidate, ...args);
     });
     try {
-      const result = await diagnoseCourse({ id: 'course', folder_name: 'Course', data: JSON.stringify({ lessons: [{ videos: [{ file: 'video.mp4' }] }] }) });
+      const result = await diagnoseCourse({ id: 'course', courseDir: path.join(root, 'Course'), data: JSON.stringify({ lessons: [{ videos: [{ file: 'video.mp4' }] }] }) });
       expect(result.error).toMatch(/missing or unreadable/);
       if (code === 'ENOENT') expect(result.missing).toEqual(['video.mp4']);
       else expect(result.fileErrors[0].message).toMatch(/Permission denied/);
     } finally {
       spy.mockRestore();
-      if (previous === undefined) delete process.env.CONTENT_DIR; else process.env.CONTENT_DIR = previous;
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

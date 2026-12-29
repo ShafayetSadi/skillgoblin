@@ -132,6 +132,7 @@
             :has-previous="position > 0" :has-next="position >= 0 && position < totalVideos - 1"
             @previous="stepVideo(-1)" @next="stepVideo(1)"
           />
+          <CourseDescription class="mt-6" :description="course?.description" />
         </section>
 
         <aside v-if="course.id" aria-label="Course content"
@@ -265,6 +266,7 @@ import { useSession } from '~/composables/useSession';
 import { useAccountActions } from '~/composables/useAccountActions';
 import CourseFilesModal from '~/components/CourseFilesModal.vue';
 import CourseHeader from '../../components/course/CourseHeader.vue';
+import CourseDescription from '../../components/course/CourseDescription.vue';
 import VideoPlayer from '../../components/video/VideoPlayer.vue';
 import VideoInfo from '../../components/video/VideoInfo.vue';
 import { getVideoId } from '~/utils/videoIdentity.js';

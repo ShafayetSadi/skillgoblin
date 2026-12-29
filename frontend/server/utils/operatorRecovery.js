@@ -14,7 +14,13 @@ export function validateDatabase(db) {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) throw new Error(`Not a SkillGoblin database: missing ${table}`);
   }
   db.prepare('SELECT id,name,password,pin FROM users LIMIT 0').all();
-  db.prepare('SELECT id,data,folder_name FROM courses LIMIT 0').all();
+  // Backups taken before 008_content_roots still use folder_name; the
+  // migration converts them on the next start.
+  const courseColumns = new Set(db.prepare("SELECT name FROM pragma_table_info('courses')").all().map(c => c.name));
+  if (!courseColumns.has('id') || !courseColumns.has('data') ||
+    !(courseColumns.has('folder_name') || (courseColumns.has('content_root_id') && courseColumns.has('relative_path')))) {
+    throw new Error('Not a SkillGoblin database: unexpected courses table');
+  }
   db.prepare('SELECT user_id,progress FROM user_progress LIMIT 0').all();
   const known = new Set(migrations.map(m => m.name));
   const applied = db.prepare('SELECT name FROM migrations').all();

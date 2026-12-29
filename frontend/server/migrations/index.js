@@ -10,6 +10,7 @@ import m005CredentialUpgrades from './005_credential_upgrades.js';
 
 import m006StableProgress from './006_stable_progress.js';
 import m007LibraryAvailability from './007_library_availability.js';
+import m008ContentRoots from './008_content_roots.js';
 
 export default [
   m001_initial,
@@ -18,5 +19,6 @@ export default [
   m004UniqueUserNames,
   m005CredentialUpgrades,
   m006StableProgress,
-  m007LibraryAvailability
+  m007LibraryAvailability,
+  m008ContentRoots
 ];
