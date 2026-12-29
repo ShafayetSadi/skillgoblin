@@ -19,7 +19,10 @@ COPY frontend/package*.json frontend/.npmrc ./
 # npm silently skips optional dependencies whose download fails, which would
 # leave sharp without libvips and crash the server at startup. The check shares
 # this RUN so a bad install is never cached as a good layer.
-RUN npm ci && test -f node_modules/@img/sharp-libvips-linuxmusl-x64/lib/index.js
+#
+# nodedir points node-gyp at the headers shipped in the base image, so native
+# builds don't download them (that request times out on slow connections).
+RUN npm_config_nodedir=/usr/local npm ci && test -f node_modules/@img/sharp-libvips-linuxmusl-x64/lib/index.js
 
 # Copy application code
 COPY frontend ./
