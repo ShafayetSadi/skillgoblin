@@ -2,7 +2,7 @@ import { defineEventHandler, getQuery, createError } from 'h3';
 import { requireAdmin } from '../../utils/authz.js';
 import { getDb } from '../../utils/db.js';
 import { resolveCourseById } from '../../utils/courseHelpers.js';
-import { initialScanStatus } from '../../utils/courseWatcher.js';
+import { getWatcherConfiguration, initialScanStatus } from '../../utils/courseWatcher.js';
 import { getScanErrors } from '../../utils/scanDiagnostics.js';
 import { diagnoseCourse } from '../../utils/mediaDiagnostics.js';
 
@@ -36,7 +36,10 @@ export default defineEventHandler(async event => {
     finally { probing = false; }
   }
   return {
-    configuration: { contentRoots: describeContentRoots(db), databasePath: db.name, watcherIntervalMs: parseInt(process.env.CHOKIDAR_POLLING_INTERVAL || '60000', 10), mediaProbeTimeoutMs: 10000 },
+    configuration: {
+      contentRoots: describeContentRoots(db), databasePath: db.name,
+      ...getWatcherConfiguration(), mediaProbeTimeoutMs: 10000
+    },
     scan: { ...initialScanStatus }, errors: getScanErrors(),
     counts: db.prepare(`SELECT count(*) AS total, coalesce(sum(NOT (${VISIBLE})), 0) AS unavailable FROM courses c JOIN content_roots r ON r.id=c.content_root_id`).get(),
     courses: db.prepare(`SELECT c.id, c.title, (${VISIBLE}) AS available, c.video_count AS videoCount FROM courses c JOIN content_roots r ON r.id=c.content_root_id ORDER BY available ASC, c.title LIMIT 100`).all()

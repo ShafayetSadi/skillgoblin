@@ -1,4 +1,4 @@
-import { scanCoursesOnStartup, setupFileWatcher, initialScanStatus, closeCourseWatchers } from '../utils/courseWatcher';
+import { scanCoursesOnStartup, setupFileWatcher, initialScanStatus, closeCourseWatchers, watcherInterval } from '../utils/courseWatcher';
 
 // Nitro server plugin — completes the required-root startup scan before the
 // server becomes ready, then starts the single chokidar watcher instance. This is the ONE place
@@ -10,10 +10,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     throw new Error(`Startup course scan failed: ${initialScanStatus.error || 'unknown error'}`);
   }
 
-  const pollingInterval = parseInt(process.env.CHOKIDAR_POLLING_INTERVAL || '60000', 10);
-  if (pollingInterval > 0) {
-    setupFileWatcher(pollingInterval);
-  } else {
-    console.log('CHOKIDAR_POLLING_INTERVAL is set to 0. File watcher disabled.');
-  }
+  const watcher = setupFileWatcher(watcherInterval(process.env.CHOKIDAR_POLLING_INTERVAL));
+  console.log('Library watcher:', !watcher ? 'disabled' :
+    watcher.options.usePolling ? `polling every ${watcher.options.interval} ms` : 'native filesystem events');
 });

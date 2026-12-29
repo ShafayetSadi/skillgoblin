@@ -34,7 +34,7 @@ services:
       - CONTENT_DIRS=manual-a=/courses/manual-a,manual-b=/courses/manual-b
       - ADMIN_NAME=admin
       - ADMIN_PASSWORD=skill-goblin-test
-      - CHOKIDAR_POLLING_INTERVAL=60000
+      - CHOKIDAR_POLLING_INTERVAL=${CHOKIDAR_POLLING_INTERVAL:-}
     ports:
       - "3000:3000"
     restart: unless-stopped

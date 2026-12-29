@@ -28,9 +28,9 @@ SkillGoblin is a lightweight, self-contained learning platform designed for loca
 
 - **Content organization**
   - Multiple named, read-only content roots merged into one course library
-  - Course categories with color-coding
+  - Search, category filters, and sorting across All Courses, In Progress, Favorites, and Completed
   - Hierarchical lesson structure
-  - Video playback with progress tracking
+  - Video playback with saved positions, previous and next controls, and a searchable lesson list
   - Course descriptions and thumbnails
   - Natural sorting of video files
   - Real-time file monitoring for course updates and deletions
@@ -123,7 +123,7 @@ The application reads the following environment variables:
 | `APP_BACKGROUND_COLOR` | No | `#111827` | PWA splash screen background. Same hex format as `APP_THEME_COLOR`. |
 | `CONTENT_DIRS` | Yes | — | Comma-separated named absolute roots, for example `drive1=/courses/drive1,drive2=/courses/drive2`. Root names must match `[a-z][a-z0-9_-]*`. |
 | `NUXT_DATABASE_PATH` / `DATABASE_PATH` / `DB_PATH` | No | `/app/data/database/database.sqlite` | Runtime SQLite path, in the listed precedence order. The server and operator CLI share this resolution. |
-| `CHOKIDAR_POLLING_INTERVAL` | No | `60000` | File watcher polling interval in milliseconds. Set to `0` to disable the watcher entirely (e.g. on Unraid, to stop drives spinning up). |
+| `CHOKIDAR_POLLING_INTERVAL` | No | unset | Unset or empty uses native filesystem events. A positive integer enables polling in milliseconds. Set `0` for startup and manual scans only. |
 | `TRUST_PROXY_HOPS` | No | `0` | Exact number of trusted reverse proxies. Leave at `0` for direct LAN HTTP. Set for a trusted HTTPS proxy so client-IP and forwarded-protocol headers are accepted. |
 | `COOKIE_SECURE` | No | auto | `true` forces Secure cookies/HSTS for HTTPS proxy setups; `false` forces them off for intentional plain LAN HTTP. Normally `TRUST_PROXY_HOPS` plus `X-Forwarded-Proto=https` is sufficient. |
 | `AUTH_REQUEST_LIMIT` | No | `20` | Authentication requests allowed per client IP per minute. Positive integer. |
@@ -186,6 +186,8 @@ docker compose up
 1. Create a folder under any directory listed in `CONTENT_DIRS`.
 2. Add lesson subfolders with video files.
 3. The watcher picks them up automatically. You can also trigger a rescan from the admin avatar dropdown.
+
+On local disks, leave `CHOKIDAR_POLLING_INTERVAL` unset to avoid periodic file checks. Older Compose files may still explicitly set `60000`, which keeps polling enabled. Check the startup log for the active watcher mode. If an SMB, NFS, or Docker mount misses changes, set `CHOKIDAR_POLLING_INTERVAL=60000` and recreate the container. For sleeping drives, use `0` and rescan after adding courses.
 
 ### Removing courses
 
@@ -335,7 +337,16 @@ course symlinks are ignored. Nested symlinks are usable only when their target
 remains inside the same course; cross-course and cross-root targets are rejected.
 Configured roots may not overlap.
 
-### Newest-first sort
+### Browsing and watching courses
+
+The library remembers the current view, category, search, sort order, and page
+in the URL. The back arrow in a course returns you to that view. Star a course
+to put it in Favorites. Completed lists courses where every video is marked
+complete. The percentage watched on a card also includes partial playback.
+
+On desktop, **Wide player** moves the lesson list below the video without
+restarting playback. **Previous** and **Next** work across lesson boundaries.
+Open **Files** beside Course content to download supplementary materials.
 
 The courses page has a sort dropdown next to the search bar. Pick "Newest
 first" to order courses by `created_at DESC` (most recently added first).
