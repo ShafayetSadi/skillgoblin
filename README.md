@@ -305,14 +305,14 @@ and `01-intro.srt`). The server detects it at scan time, exposes a
 `subtitle` field on the video payload, and serves the matching `.vtt` URL
 via on-the-fly SRT-to-VTT conversion. The player lists every text track the
 browser exposes, including subtitles embedded in the video container and the
-sidecar track. Selecting a language hides every other track; selecting the
-active language again turns subtitles off. The preference is restored for the
+sidecar track. Selecting a language hides every other track; **CC off** turns
+subtitles off. The preference is restored for the
 next lesson when a matching track is available.
 
 Sidecars default to language code `en`. Set `SUBTITLE_LANGUAGE` to another
 BCP 47 language code and optionally set `SUBTITLE_LABEL` to the label you want
 shown in the player. The selector itself is language-agnostic and derives its
-buttons from the browser's `TextTrackList`.
+options from the browser's `TextTrackList`.
 
 ### File monitoring
 
@@ -346,6 +346,21 @@ complete. The percentage watched on a card also includes partial playback.
 
 On desktop, **Wide player** moves the lesson list below the video without
 restarting playback. **Previous** and **Next** work across lesson boundaries.
+When a video ends, the next one starts after a five-second countdown you can
+cancel. Turn off **Autoplay next** to choose each time instead.
+
+The player responds to these keys anywhere on the course page, except while you
+are typing or a dialog is open:
+
+| Key | Action |
+| --- | --- |
+| `Space` or `K` | Play or pause |
+| `J` / `L` or `←` / `→` | Back / forward 10 seconds |
+| `<` / `>` | Slower / faster |
+| `C` | Subtitles on or off |
+| `M` | Mute |
+| `F` | Fullscreen |
+
 Open **Files** beside Course content to download supplementary materials.
 
 The courses page has a sort dropdown next to the search bar. Pick "Newest

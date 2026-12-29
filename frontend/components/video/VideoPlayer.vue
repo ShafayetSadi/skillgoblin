@@ -1,26 +1,35 @@
 <template>
   <div class="bg-black rounded-xl overflow-hidden">
-    <div class="aspect-video relative">
+    <!-- Fullscreen targets this wrapper rather than the <video>, so the
+         controls, subtitles menu and next-lesson prompt come along. -->
+    <div
+      ref="stage"
+      class="aspect-video relative bg-black"
+      :class="{ 'cursor-none': src && !controlsShown }"
+      data-testid="player-stage"
+      @pointermove="showControls"
+      @pointerleave="onPointerLeave"
+      @pointerdown.capture="onPointerDown"
+      @focusin="showControls"
+    >
       <video
         v-if="src"
         ref="player"
         class="absolute inset-0 w-full h-full"
-        @focus="showNativeControlsTemporarily"
-        :controls="nativeControlsVisible"
+        :class="{ 'captions-raised': captionsRaised }"
         crossorigin="anonymous"
         playsinline
-        @timeupdate="$emit('timeupdate', $event)"
+        @timeupdate="onTimeUpdate"
         @ended="onEnded"
         @play="onPlay"
         @pause="onPause"
+        @seeking="onSeeking"
         @seeked="$emit('seeked')"
-        @pointermove="showNativeControlsTemporarily"
-        @pointerleave="hideNativeControlsIfPlaying"
-        @pointerdown="holdNativeControls"
-        @pointerup="showNativeControlsTemporarily"
+        @progress="syncBuffered"
+        @durationchange="syncTime"
+        @volumechange="syncVolume"
         @click="onVideoClick"
-        @keydown.space.prevent="togglePlayback"
-        @keydown.k.prevent="togglePlayback"
+        @dblclick="toggleFullscreen"
         @waiting="onWaiting"
         @playing="onPlaying"
         @canplay="onCanPlay"
@@ -45,10 +54,7 @@
       </div>
 
       <!-- Buffering spinner: visible only when the player is stalled waiting
-           for data AND there's no terminal error. Browser media controls
-           show a tiny spinner in some implementations, but
-           it's inconsistent and easy to miss against a dark frame; this
-           overlay is the explicit "we're loading, don't worry" signal. -->
+           for data AND there's no terminal error. -->
       <div
         v-if="src && isBuffering && !errorState"
         class="pointer-events-none absolute inset-0 flex items-center justify-center"
@@ -64,11 +70,11 @@
            which fires loadstart/canplay if the resource recovered. -->
       <div
         v-if="src && errorState"
-        class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/80 text-white text-center px-4"
+        class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/80 text-white text-center px-4 pb-16"
         data-testid="player-error"
         role="alert"
       >
-        <svg xmlns="http://www.w3.org/2000/svg" class="h-10 w-10 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-10 w-10 text-red-400 max-sm:hidden" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3m0 3h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
         </svg>
         <p class="text-sm font-medium">Could not load this video.</p>
@@ -79,64 +85,65 @@
           @click="retryLoad"
         >Retry</button>
       </div>
+
+      <PlayerControls
+        v-if="src"
+        :inert="nextPrompt ? true : undefined"
+        :visible="controlsShown"
+        :paused="paused"
+        :position="position"
+        :duration="duration"
+        :buffered="buffered"
+        :muted="muted"
+        :volume="volume"
+        :rate="playbackRate"
+        :tracks="trackOptions"
+        :track-id="selectedTrackId"
+        :pip-supported="pipSupported"
+        :pip-active="isPipActive"
+        :fullscreen="isFullscreen"
+        @toggle-play="togglePlayback"
+        @skip="skip"
+        @seek="seekTo"
+        @toggle-mute="toggleMute"
+        @volume="setVolume"
+        @rate="setRate"
+        @track="selectSubtitleTrack"
+        @toggle-pip="togglePip"
+        @toggle-fullscreen="toggleFullscreen"
+      />
+
+      <div
+        v-if="nextPrompt"
+        ref="nextPromptEl"
+        class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 px-4 text-center text-white"
+        data-testid="player-next-prompt"
+      >
+        <div class="max-w-full" role="status">
+          <p class="text-sm text-gray-300">Next lesson</p>
+          <p class="line-clamp-2 text-base sm:text-xl font-semibold">{{ nextPrompt.title }}</p>
+        </div>
+        <p v-if="nextPrompt.secondsLeft !== null" class="text-sm text-gray-300 tabular-nums" aria-hidden="true">
+          Starting in {{ nextPrompt.secondsLeft }}s
+        </p>
+        <div class="flex gap-2 text-sm font-semibold">
+          <button type="button" class="h-10 rounded-lg border border-gray-500 px-4 hover:bg-white/10"
+            data-testid="player-next-cancel" @click="cancelNext">Cancel</button>
+          <button type="button" class="h-10 rounded-lg bg-primary-600 px-4 hover:bg-primary-500"
+            data-testid="player-next-play" @click="playNext">Play now</button>
+        </div>
+      </div>
     </div>
     <div
       v-if="src"
-      class="flex flex-wrap items-center gap-2 sm:gap-3 px-2 sm:px-3 py-2 bg-gray-800 text-gray-100 text-sm [color-scheme:dark]"
-      data-testid="player-controls"
+      class="flex flex-wrap items-center gap-2 sm:gap-3 px-2 sm:px-3 py-2 bg-gray-800 text-gray-100 text-sm"
     >
-      <div
-        v-if="trackOptions.length"
-        class="flex flex-wrap items-center gap-1"
-        data-testid="player-subtitle-selector"
-      >
-        <span class="mr-1 text-xs uppercase tracking-wide text-gray-400">Subtitles</span>
-        <button
-          v-for="option in trackOptions"
-          :key="option.id"
-          type="button"
-          data-testid="player-subtitle-track"
-          :data-language="option.language"
-          class="px-2 py-1 rounded border focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
-          :class="selectedTrackId === option.id ? 'border-primary-400 bg-primary-700/30' : 'border-gray-600 hover:border-gray-400'"
-          :aria-pressed="selectedTrackId === option.id"
-          :title="selectedTrackId === option.id ? `Turn off ${option.label} subtitles` : `Show ${option.label} subtitles`"
-          @click="selectSubtitleTrack(option)"
-        >
-          {{ option.label }}
-        </button>
-      </div>
-      <label class="flex items-center gap-1">
-        <span class="sr-only sm:not-sr-only text-gray-300">Speed</span>
-        <select
-          data-testid="player-speed"
-          class="bg-gray-900 border border-gray-600 rounded-md pl-2 pr-7 py-1 text-sm min-h-9 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400"
-          :value="playbackRate"
-          @change="onRateChange"
-        >
-          <option v-for="r in ALLOWED_RATES" :key="r" :value="r">{{ r }}×</option>
-        </select>
+      <label class="inline-flex min-h-9 items-center gap-2 text-xs cursor-pointer"
+        title="Start the next lesson automatically when a video ends">
+        <input type="checkbox" class="rounded border-gray-500 bg-gray-900 text-primary-600 checked:bg-primary-600"
+          data-testid="player-autoplay-next" :checked="autoplayNext" @change="onAutoplayNextChange">
+        Autoplay next
       </label>
-      <!-- Picture-in-Picture: hidden when the browser doesn't support it
-           (Firefox without the toolbar API exposed, anything mobile in iOS
-           Safari < 14, etc.). Toggling pulls the video into a floating
-           window the user can drag over other tabs. -->
-      <button
-        v-if="pipSupported"
-        type="button"
-        data-testid="player-pip"
-        class="inline-flex items-center gap-1 px-2 min-h-9 rounded-md border focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-400 text-xs"
-        :class="isPipActive ? 'border-primary-400 bg-primary-700/30' : 'border-gray-600 hover:border-gray-400'"
-        :aria-pressed="isPipActive"
-        :title="isPipActive ? 'Exit picture-in-picture' : 'Picture-in-picture'"
-        @click="togglePip"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <rect x="3" y="5" width="18" height="14" rx="2" />
-          <rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor" stroke="none" />
-        </svg>
-        PiP
-      </button>
       <button
         type="button"
         data-testid="start-from-beginning"
@@ -162,9 +169,11 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { computed, ref, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import {
   ALLOWED_RATES,
+  getAutoplayNext,
+  setAutoplayNext,
   getCcDefault,
   setCcDefault,
   getSubtitleTrackPreference,
@@ -172,6 +181,8 @@ import {
   getPlaybackRate,
   setPlaybackRate,
 } from '../../utils/playerPreferences.js';
+import { playerShortcut } from '../../utils/playerShortcuts.js';
+import PlayerControls from './PlayerControls.vue';
 import {
   applyTextTrackSelection,
   chooseTextTrack,
@@ -189,7 +200,7 @@ const props = defineProps({
   placeholderText: { type: String, default: 'Select a video to start' },
 });
 
-const emit = defineEmits(['timeupdate', 'ended', 'pause', 'seeked', 'loadedmetadata', 'start-from-beginning', 'toggle-wide']);
+const emit = defineEmits(['timeupdate', 'ended', 'pause', 'seeked', 'loadedmetadata', 'start-from-beginning', 'toggle-wide', 'next']);
 
 const player = ref(null);
 const subtitleTrack = ref(null);
@@ -206,13 +217,33 @@ const isBuffering = ref(false);
 const errorState = ref(null);
 const isPipActive = ref(false);
 const pipSupported = ref(false);
-// Safari's media chrome may remain over the course content while the pointer
-// is idle. Temporarily remove the native `controls` attribute during active
-// playback, then restore it immediately on pointer/keyboard interaction.
-// Paused and ended videos always retain their controls.
-const nativeControlsVisible = ref(true);
-const CONTROLS_IDLE_MS = 1600;
+const stage = ref(null);
+const isFullscreen = ref(false);
+// Mirrors of the media element, updated from its events.
+const paused = ref(true);
+const position = ref(0);
+const duration = ref(0);
+const buffered = ref(0);
+const muted = ref(false);
+const volume = ref(1);
+const SKIP_SECONDS = 10;
+
+// Controls fade out during active playback and always stay up otherwise.
+const controlsActive = ref(true);
+const controlsShown = computed(() => controlsActive.value || paused.value || !!errorState.value);
+const CONTROLS_IDLE_MS = 2500;
 let controlsHideTimer = null;
+let lastPointerType = 'mouse';
+let controlsShownAtPointerDown = true;
+
+// End-of-lesson prompt: { title, secondsLeft }, with secondsLeft null when
+// autoplay is off and the learner has to choose.
+const NEXT_DELAY_SECONDS = 5;
+const nextPrompt = ref(null);
+const nextPromptEl = ref(null);
+const autoplayNext = ref(true);
+let nextTimer = null;
+
 // Track which textTracks list we've registered the addtrack listener on,
 // so we attach exactly once and detach the same instance on unmount even
 // if the underlying <video> remounts.
@@ -266,7 +297,10 @@ watch(() => props.src, (newSrc, oldSrc) => {
   isBuffering.value = false;
   trackOptions.value = [];
   selectedTrackId.value = '';
-  nativeControlsVisible.value = true;
+  cancelNext();
+  position.value = 0;
+  duration.value = 0;
+  buffered.value = 0;
   player.value.pause();
   player.value.load();
 }, { flush: 'post' });
@@ -282,6 +316,8 @@ watch(player, (newPlayer) => {
     // Re-apply the selected subtitle in case tracks were already attached
     // synchronously (e.g. when src + subtitleSrc both render in the same tick).
     refreshTrackOptions();
+    syncTime();
+    syncVolume();
   } else {
     detachTrackListener();
     detachPipListeners();
@@ -300,6 +336,7 @@ watch(() => props.subtitleSrc, async () => {
 
 function onLoadedMetadata(event) {
   applySeek();
+  syncTime();
   if (player.value) {
     player.value.playbackRate = playbackRate.value;
   }
@@ -317,7 +354,7 @@ function onWaiting() {
 function onPlaying() {
   isBuffering.value = false;
   errorState.value = null;
-  scheduleNativeControlsHide();
+  showControls();
 }
 function onCanPlay() {
   isBuffering.value = false;
@@ -344,51 +381,88 @@ function retryLoad() {
 }
 
 function clearControlsHideTimer() {
-  if (controlsHideTimer !== null) {
-    clearTimeout(controlsHideTimer);
-    controlsHideTimer = null;
+  clearTimeout(controlsHideTimer);
+  controlsHideTimer = null;
+}
+
+function showControls() {
+  controlsActive.value = true;
+  clearControlsHideTimer();
+  controlsHideTimer = setTimeout(hideControls, CONTROLS_IDLE_MS);
+}
+
+function hideControls() {
+  // A mouse resting on the bar is about to use it. Touch leaves :hover
+  // stuck after a tap, so it can't be trusted there.
+  if (lastPointerType === 'mouse' && stage.value?.querySelector('[data-testid=player-controls]:hover')) {
+    showControls();
+    return;
+  }
+  clearControlsHideTimer();
+  controlsActive.value = false;
+}
+
+function onPointerDown(event) {
+  lastPointerType = event.pointerType || 'mouse';
+  controlsShownAtPointerDown = controlsShown.value;
+  showControls();
+}
+
+function onPointerLeave(event) {
+  // Lifting a finger also fires pointerleave; let the idle timer handle it.
+  if (event.pointerType === 'mouse') {
+    clearControlsHideTimer();
+    controlsActive.value = false;
   }
 }
 
-function scheduleNativeControlsHide() {
-  clearControlsHideTimer();
-  if (!player.value || player.value.paused || player.value.ended) return;
-  controlsHideTimer = setTimeout(() => {
-    nativeControlsVisible.value = false;
-    controlsHideTimer = null;
-  }, CONTROLS_IDLE_MS);
+function syncTime() {
+  if (!player.value) return;
+  position.value = player.value.currentTime || 0;
+  duration.value = Number.isFinite(player.value.duration) ? player.value.duration : 0;
+  syncBuffered();
 }
 
-function showNativeControlsTemporarily() {
-  nativeControlsVisible.value = true;
-  scheduleNativeControlsHide();
-}
-
-function holdNativeControls() {
-  nativeControlsVisible.value = true;
-  clearControlsHideTimer();
-}
-
-function hideNativeControlsIfPlaying() {
-  clearControlsHideTimer();
-  if (player.value && !player.value.paused && !player.value.ended) {
-    nativeControlsVisible.value = false;
+function syncBuffered() {
+  const video = player.value;
+  if (!video) return;
+  let end = 0;
+  for (let i = 0; i < video.buffered.length; i += 1) {
+    if (video.buffered.start(i) <= video.currentTime + 0.5) end = video.buffered.end(i);
   }
+  buffered.value = end;
+}
+
+function syncVolume() {
+  if (!player.value) return;
+  muted.value = player.value.muted || player.value.volume === 0;
+  volume.value = player.value.volume;
+}
+
+function onTimeUpdate(event) {
+  syncTime();
+  emit('timeupdate', event);
+}
+
+function onSeeking() {
+  // Rewinding from the end means the learner isn't done with this lesson.
+  cancelNext();
+  syncTime();
 }
 
 function onPlay() {
-  scheduleNativeControlsHide();
+  paused.value = false;
+  cancelNext();
+  showControls();
 }
 
 function onPause(event) {
-  clearControlsHideTimer();
-  nativeControlsVisible.value = true;
+  paused.value = true;
   emit('pause', event);
 }
 
 function onEnded(event) {
-  clearControlsHideTimer();
-  nativeControlsVisible.value = true;
+  paused.value = true;
   emit('ended', event);
 }
 
@@ -401,18 +475,127 @@ function play() {
 
 function togglePlayback() {
   if (!player.value) return;
-  nativeControlsVisible.value = true;
-  try {
-    if (player.value.paused || player.value.ended) play();
-    else player.value.pause();
-  } catch {}
+  if (player.value.paused || player.value.ended) play();
+  else player.value.pause();
 }
 
 function onVideoClick() {
-  // With native chrome visible, the browser owns clicks on its shadow-DOM
-  // controls. Once hidden, a click still needs to provide the familiar
-  // play/pause action and reveal the controls again.
-  if (!nativeControlsVisible.value) togglePlayback();
+  if (lastPointerType === 'mouse') {
+    togglePlayback();
+  } else if (controlsShownAtPointerDown) {
+    // On touch a tap reveals or dismisses the controls instead of pausing.
+    clearControlsHideTimer();
+    controlsActive.value = false;
+  }
+}
+
+function seekTo(time) {
+  if (!player.value || !duration.value) return;
+  player.value.currentTime = Math.min(duration.value, Math.max(0, time));
+  position.value = player.value.currentTime;
+}
+
+function skip(delta) {
+  if (player.value) seekTo(player.value.currentTime + delta);
+}
+
+function toggleMute() {
+  if (!player.value) return;
+  if (muted.value) {
+    player.value.muted = false;
+    if (player.value.volume === 0) player.value.volume = 1;
+  } else {
+    player.value.muted = true;
+  }
+}
+
+function setVolume(value) {
+  if (!player.value) return;
+  player.value.volume = value;
+  player.value.muted = value === 0;
+}
+
+function fullscreenElement() {
+  return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
+
+function onFullscreenChange() {
+  isFullscreen.value = !!stage.value && fullscreenElement() === stage.value;
+}
+
+async function toggleFullscreen() {
+  try {
+    if (fullscreenElement()) {
+      await (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+      return;
+    }
+    const el = stage.value;
+    const request = el?.requestFullscreen || el?.webkitRequestFullscreen;
+    if (request) await request.call(el);
+    // iPhone Safari can only make the <video> itself fullscreen.
+    else player.value?.webkitEnterFullscreen?.();
+  } catch (err) {
+    console.warn('[player] Fullscreen toggle failed:', err?.message || err);
+  }
+}
+
+function onKeydown(event) {
+  if (!player.value || document.querySelector('dialog[open], [role="dialog"], [aria-modal="true"]')) return;
+  const action = playerShortcut(event);
+  if (!action) {
+    if (stage.value?.contains(event.target)) showControls();
+    return;
+  }
+  event.preventDefault();
+  showControls();
+  if (action === 'toggle-play') togglePlayback();
+  else if (action === 'skip-back') skip(-SKIP_SECONDS);
+  else if (action === 'skip-forward') skip(SKIP_SECONDS);
+  else if (action === 'toggle-fullscreen') toggleFullscreen();
+  else if (action === 'toggle-mute') toggleMute();
+  else if (action === 'toggle-captions') toggleCaptions();
+  else setRate(ALLOWED_RATES[ALLOWED_RATES.indexOf(playbackRate.value) + (action === 'faster' ? 1 : -1)]);
+}
+
+// Called by the parent once it has accepted the `ended` event, so a stale
+// event from a superseded video never opens the prompt.
+async function offerNext(title) {
+  cancelNext();
+  const focusInside = stage.value?.contains(document.activeElement);
+  nextPrompt.value = { title, secondsLeft: autoplayNext.value ? NEXT_DELAY_SECONDS : null };
+  if (autoplayNext.value) startNextCountdown();
+  await nextTick();
+  if (focusInside) nextPromptEl.value?.querySelector('[data-testid=player-next-play]')?.focus();
+}
+
+function startNextCountdown() {
+  // Use a deadline: background tabs throttle intervals.
+  const deadline = Date.now() + NEXT_DELAY_SECONDS * 1000;
+  nextTimer = setInterval(() => {
+    const secondsLeft = Math.ceil((deadline - Date.now()) / 1000);
+    if (secondsLeft <= 0) playNext();
+    else nextPrompt.value.secondsLeft = secondsLeft;
+  }, 250);
+}
+
+function cancelNext() {
+  clearInterval(nextTimer);
+  nextTimer = null;
+  nextPrompt.value = null;
+}
+
+function playNext() {
+  cancelNext();
+  emit('next');
+}
+
+function onAutoplayNextChange(event) {
+  autoplayNext.value = event.target.checked;
+  setAutoplayNext(autoplayNext.value);
+  if (!nextPrompt.value) return;
+  clearInterval(nextTimer);
+  nextPrompt.value.secondsLeft = autoplayNext.value ? NEXT_DELAY_SECONDS : null;
+  if (autoplayNext.value) startNextCountdown();
 }
 
 // Picture-in-Picture wiring. The button is hidden entirely when the
@@ -474,7 +657,45 @@ function applySelectedTrack() {
   applyingTrackModes = true;
   applyTextTrackSelection(tracks, selectedTrackId.value);
   queueMicrotask(() => { applyingTrackModes = false; });
+  watchCues(Array.from(tracks).find(track => track.mode === 'showing') || null);
 }
+
+// Native controls push captions up out of their way; do the same for ours,
+// but only for cues the author left on automatic placement. Chromium and
+// Safari expose the caption container to CSS (and Chromium doesn't repaint
+// when cue.line changes); Firefox has only cue.line.
+const captionsRaised = ref(false);
+const autoPlacedCues = new WeakSet();
+let cueTrack = null;
+
+function watchCues(track) {
+  if (cueTrack !== track) {
+    cueTrack?.removeEventListener('cuechange', placeCues);
+    cueTrack = track;
+    cueTrack?.addEventListener('cuechange', placeCues);
+  }
+  placeCues();
+}
+
+function placeCues() {
+  const cues = Array.from(cueTrack?.activeCues || []);
+  for (const cue of cues) if (cue.line === 'auto') autoPlacedCues.add(cue);
+  if (!CSS.supports('-moz-appearance', 'none')) {
+    captionsRaised.value = controlsShown.value && cues.every(cue => autoPlacedCues.has(cue));
+    return;
+  }
+  const height = player.value?.clientHeight;
+  const barHeight = stage.value?.querySelector('[data-testid=player-controls]')?.clientHeight || 0;
+  if (!height) return;
+  // A WebVTT line is a little over 6% of the video height.
+  const barLines = Math.ceil(barHeight / (height * 0.06));
+  for (const cue of cues) {
+    if (!autoPlacedCues.has(cue)) continue;
+    const line = controlsShown.value ? -(barLines + cue.text.split('\n').length - 1) : 'auto';
+    if (cue.line !== line) cue.line = line;
+  }
+}
+watch(controlsShown, placeCues);
 
 function refreshTrackOptions() {
   if (!player.value?.textTracks) return;
@@ -502,26 +723,38 @@ function onTrackListChanged() {
   if (!applyingTrackModes) refreshTrackOptions();
 }
 
-function selectSubtitleTrack(option) {
-  const turnOff = selectedTrackId.value === option.id;
-  subtitlesEnabled.value = !turnOff;
-  selectedTrackId.value = turnOff ? '' : option.id;
-  setCcDefault(!turnOff);
-  if (!turnOff) setSubtitleTrackPreference(option.preference);
+function selectSubtitleTrack(id) {
+  const option = trackOptions.value.find(track => track.id === id);
+  subtitlesEnabled.value = !!option;
+  selectedTrackId.value = option?.id || '';
+  setCcDefault(!!option);
+  if (option) setSubtitleTrackPreference(option.preference);
   applySelectedTrack();
 }
 
-function onRateChange(event) {
-  const v = Number(event.target.value);
-  if (!ALLOWED_RATES.includes(v)) return;
-  playbackRate.value = v;
-  setPlaybackRate(v);
-  if (player.value) player.value.playbackRate = v;
+function toggleCaptions() {
+  if (!trackOptions.value.length) return;
+  selectSubtitleTrack(selectedTrackId.value ? '' : chooseTextTrack(
+    trackOptions.value,
+    getSubtitleTrackPreference(),
+    authoredTrackIndex(player.value.textTracks),
+  ));
+}
+
+function setRate(value) {
+  if (!ALLOWED_RATES.includes(value)) return;
+  playbackRate.value = value;
+  setPlaybackRate(value);
+  if (player.value) player.value.playbackRate = value;
 }
 
 onMounted(() => {
   subtitlesEnabled.value = getCcDefault();
   playbackRate.value = getPlaybackRate();
+  autoplayNext.value = getAutoplayNext();
+  window.addEventListener('keydown', onKeydown);
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
   // Feature-detect PiP up front. Hiding the button entirely on unsupported
   // browsers is friendlier than showing one that fails when clicked.
   pipSupported.value = typeof document !== 'undefined'
@@ -538,13 +771,19 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown);
+  document.removeEventListener('fullscreenchange', onFullscreenChange);
+  document.removeEventListener('webkitfullscreenchange', onFullscreenChange);
   clearControlsHideTimer();
+  cancelNext();
+  cueTrack?.removeEventListener('cuechange', placeCues);
   detachTrackListener();
   detachPipListeners();
 });
 
 defineExpose({
   play,
+  offerNext,
   pause() { if (player.value) player.value.pause(); },
   getCurrentTime() { return player.value ? player.value.currentTime : 0; },
   getDuration() { return player.value ? player.value.duration : 0; },
@@ -556,3 +795,7 @@ defineExpose({
   getCurrentSrc() { return player.value ? player.value.currentSrc : ''; },
 });
 </script>
+
+<style scoped>
+.captions-raised::-webkit-media-text-track-container { transform: translateY(-4rem); }
+</style>

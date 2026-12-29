@@ -10,6 +10,8 @@ import {
   setSubtitleTrackPreference,
   getPlaybackRate,
   setPlaybackRate,
+  getAutoplayNext,
+  setAutoplayNext,
 } from '../../utils/playerPreferences.js';
 
 beforeEach(() => {
@@ -74,5 +76,15 @@ describe('playback rate', () => {
   it('rejects out-of-allowlist values silently in setter', () => {
     setPlaybackRate(99);
     expect(window.localStorage.getItem(RATE_KEY)).toBeNull();
+  });
+});
+
+describe('autoplay next', () => {
+  it('is on until the learner turns it off', () => {
+    expect(getAutoplayNext()).toBe(true);
+    setAutoplayNext(false);
+    expect(getAutoplayNext()).toBe(false);
+    setAutoplayNext(true);
+    expect(getAutoplayNext()).toBe(true);
   });
 });

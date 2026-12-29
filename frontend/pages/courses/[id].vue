@@ -120,6 +120,7 @@
             @seeked="flushProgressSave"
             @loadedmetadata="handleVideoLoaded"
             @start-from-beginning="startFromBeginning"
+            @next="stepVideo(1)"
           />
           <div v-else class="rounded-xl bg-white dark:bg-gray-800 p-8 text-center">
             <h2 class="text-xl font-semibold">This course has no videos yet</h2>
@@ -828,11 +829,12 @@ function markAsCompleted() {
   // A stale `ended` event fired during a video transition (the user
   // clicked another row before the previous video's ended event drained
   // from the queue) would otherwise mark the newly-selected video as
-  // completed and auto-advance past it. Same gate as updateProgress.
+  // completed and offer to advance past it. Same gate as updateProgress.
   if (transitioning.value) return;
   completedVideos.value[currentVideoId.value] = true;
   saveProgress();
-  stepVideo(1);
+  const next = playlist.value[position.value + 1];
+  if (next) videoPlayer.value?.offerNext(next.video.title);
 }
 
 // New function to mark the entire course as completed

@@ -1,6 +1,7 @@
 export const CC_KEY = 'skillgoblin:cc:default';
 export const SUBTITLE_TRACK_KEY = 'skillgoblin:subtitleTrack:preferred';
 export const RATE_KEY = 'skillgoblin:playbackRate';
+export const AUTOPLAY_NEXT_KEY = 'skillgoblin:autoplayNext';
 
 export const ALLOWED_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const ALLOWED_RATE_SET = new Set(ALLOWED_RATES);
@@ -55,4 +56,14 @@ export function setPlaybackRate(value) {
   if (!s) return;
   if (!ALLOWED_RATE_SET.has(Number(value))) return;
   s.setItem(RATE_KEY, String(value));
+}
+
+// Advancing to the next lesson is the default; only an explicit opt-out is
+// treated as off.
+export function getAutoplayNext() {
+  return safeStorage()?.getItem(AUTOPLAY_NEXT_KEY) !== '0';
+}
+
+export function setAutoplayNext(value) {
+  safeStorage()?.setItem(AUTOPLAY_NEXT_KEY, value ? '1' : '0');
 }
